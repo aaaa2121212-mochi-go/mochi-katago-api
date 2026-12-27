@@ -1,13 +1,14 @@
-FROM ubuntu:22.04
+FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y \
-    python3 python3-pip wget unzip libzip4 libgomp1 ca-certificates \
-    && wget -q -O /tmp/libzip5.deb http://archive.ubuntu.com/ubuntu/pool/main/libz/libzip/libzip5_1.7.3-1ubuntu2_amd64.deb \
-    && dpkg -i /tmp/libzip5.deb \
-    && rm -f /tmp/libzip5.deb \
+    python3 python3-pip wget unzip libgomp1 ca-certificates \
+    && (apt-get install -y libzip5t64 || apt-get install -y libzip5 || true) \
+    && if [ ! -e /usr/lib/x86_64-linux-gnu/libzip.so.5 ] && [ -e /usr/lib/x86_64-linux-gnu/libzip.so.5t64 ]; then \
+         ln -s /usr/lib/x86_64-linux-gnu/libzip.so.5t64 /usr/lib/x86_64-linux-gnu/libzip.so.5; \
+       fi \
     && rm -rf /var/lib/apt/lists/*
 
 # 下載 KataGo 官方輕量 Eigen CPU 版執行檔 (v1.15.3)
@@ -23,7 +24,7 @@ RUN wget -q -O model.bin.gz https://media.katagotraining.org/uploaded/networks/m
 RUN printf "logAllGTPCommunication = false\nnumSearchThreads = 2\nmaxVisits = 16\nreportAnalysisWinratesAs = BLACK\n" > analysis.cfg
 
 COPY requirements.txt .
-RUN pip3 install --no-cache-dir -r requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt
 
 COPY app.py .
 
