@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 import uuid
 from typing import List, Optional
 from fastapi import FastAPI, HTTPException
@@ -23,6 +24,7 @@ katago_lock = threading.Lock()
 
 
 def find_katago_binary() -> str:
+    """尋找 KataGo 可執行檔路徑，相容解壓後在根目錄或子資料夾的情況。"""
     candidates = [
         "./katago",
         "/app/katago",
@@ -39,13 +41,27 @@ def find_katago_binary() -> str:
     return "./katago"
 
 
-def ensure_katago():
+def read_stderr_tail(proc: subprocess.Popen, max_chars: int = 800) -> str:
+    """安全讀取子程序 stderr 尾端，避免阻塞。"""
+    try:
+        if proc and proc.stderr:
+            data = proc.stderr.read()
+            if data:
+                return data[-max_chars:].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def ensure_katago() -> subprocess.Popen:
+    """確保 KataGo analysis 子程序正在運作；若剛啟動就退出則附上 stderr。"""
     global katago_proc
     if katago_proc is None or katago_proc.poll() is not None:
         binary = find_katago_binary()
         if not os.path.exists("model.bin.gz"):
             raise RuntimeError("找不到 model.bin.gz，請確認 Dockerfile 模型下載是否成功")
-        katago_proc = subprocess.Popen(
+
+        proc = subprocess.Popen(
             [binary, "analysis", "-model", "model.bin.gz", "-config", "analysis.cfg"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -53,6 +69,15 @@ def ensure_katago():
             text=True,
             bufsize=1,
         )
+
+        # 短暫等待確認是否一啟動就崩潰（例如缺少函式庫或記憶體不足）
+        time.sleep(0.25)
+        code = proc.poll()
+        if code is not None:
+            err_tail = read_stderr_tail(proc)
+            raise RuntimeError(f"KataGo 啟動後立即退出 (exit={code}): {err_tail or '無 stderr 輸出'}")
+
+        katago_proc = proc
     return katago_proc
 
 
@@ -73,6 +98,7 @@ def health():
 
 @app.post("/api/score")
 def score_board(req: ScoreRequest):
+    global katago_proc
     query_id = str(uuid.uuid4())
     payload = {
         "id": query_id,
@@ -85,38 +111,43 @@ def score_board(req: ScoreRequest):
         "maxVisits": min(max(req.maxVisits or 16, 4), 60),
         "includeOwnership": True,
     }
+    encoded_payload = json.dumps(payload) + "\n"
 
     with katago_lock:
-        try:
-            proc = ensure_katago()
-            proc.stdin.write(json.dumps(payload) + "\n")
-            proc.stdin.flush()
+        last_error = ""
+        for attempt in range(2):
+            try:
+                proc = ensure_katago()
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(encoded_payload)
+                proc.stdin.flush()
 
-            while True:
-                line = proc.stdout.readline()
-                if not line:
-                    err_tail = ""
-                    try:
-                        if proc.stderr:
-                            err_tail = proc.stderr.read()[-600:]
-                    except Exception:
-                        pass
-                    katago_proc = None
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"KataGo 沒有回應 (exit={proc.poll()}): {err_tail.strip() or '無 stderr 輸出'}",
-                    )
-                data = json.loads(line)
-                if data.get("id") == query_id:
-                    if "error" in data:
-                        raise HTTPException(status_code=400, detail=data["error"])
-                    root = data.get("rootInfo", {})
-                    return {
-                        "scoreLead": root.get("scoreLead", 0),
-                        "winrate": root.get("winrate", 0.5),
-                        "ownership": data.get("ownership", []),
-                    }
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        code = proc.poll()
+                        err_tail = read_stderr_tail(proc)
+                        katago_proc = None
+                        raise RuntimeError(
+                            f"KataGo 沒有回應 (exit={code}): {err_tail or '無 stderr 輸出'}"
+                        )
+                    data = json.loads(line)
+                    if data.get("id") == query_id:
+                        if "error" in data:
+                            raise HTTPException(status_code=400, detail=data["error"])
+                        root = data.get("rootInfo", {})
+                        return {
+                            "scoreLead": root.get("scoreLead", 0),
+                            "winrate": root.get("winrate", 0.5),
+                            "ownership": data.get("ownership", []),
+                        }
+            except HTTPException:
+                raise
+            except BrokenPipeError as e:
+                last_error = f"[Errno 32] Broken pipe: {e}"
+                katago_proc = None
+            except Exception as e:
+                last_error = str(e)
+                katago_proc = None
+
+        raise HTTPException(status_code=500, detail=last_error or "KataGo 分析失敗")
