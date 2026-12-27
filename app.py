@@ -4,6 +4,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import deque
 from typing import List, Optional
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,6 +22,8 @@ app.add_middleware(
 
 katago_proc = None
 katago_lock = threading.Lock()
+MODEL_PATH = "model.txt.gz"
+stderr_lines = deque(maxlen=30)
 
 
 def find_katago_binary() -> str:
@@ -41,16 +44,14 @@ def find_katago_binary() -> str:
     return "./katago"
 
 
-def read_stderr_tail(proc: subprocess.Popen, max_chars: int = 800) -> str:
-    """安全讀取子程序 stderr 尾端，避免阻塞。"""
-    try:
-        if proc and proc.stderr:
-            data = proc.stderr.read()
-            if data:
-                return data[-max_chars:].strip()
-    except Exception:
-        pass
-    return ""
+def drain_stderr(proc: subprocess.Popen) -> None:
+    """持續讀走 stderr，避免管線塞滿後 KataGo 卡住。"""
+    for line in proc.stderr:
+        stderr_lines.append(line)
+
+
+def read_stderr_tail(max_chars: int = 800) -> str:
+    return "".join(list(stderr_lines))[-max_chars:].strip()
 
 
 def ensure_katago() -> subprocess.Popen:
@@ -58,11 +59,11 @@ def ensure_katago() -> subprocess.Popen:
     global katago_proc
     if katago_proc is None or katago_proc.poll() is not None:
         binary = find_katago_binary()
-        if not os.path.exists("model.bin.gz"):
-            raise RuntimeError("找不到 model.bin.gz，請確認 Dockerfile 模型下載是否成功")
+        if not os.path.exists(MODEL_PATH):
+            raise RuntimeError("找不到 model.txt.gz，請確認 Dockerfile 模型下載是否成功")
 
         proc = subprocess.Popen(
-            [binary, "analysis", "-model", "model.bin.gz", "-config", "analysis.cfg"],
+            [binary, "analysis", "-model", MODEL_PATH, "-config", "analysis.cfg"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -70,11 +71,16 @@ def ensure_katago() -> subprocess.Popen:
             bufsize=1,
         )
 
+        stderr_lines.clear()
+        reader = threading.Thread(target=drain_stderr, args=(proc,), daemon=True)
+        reader.start()
+
         # 短暫等待確認是否一啟動就崩潰（例如缺少函式庫或記憶體不足）
         time.sleep(0.25)
         code = proc.poll()
         if code is not None:
-            err_tail = read_stderr_tail(proc)
+            reader.join(timeout=1)
+            err_tail = read_stderr_tail()
             raise RuntimeError(f"KataGo 啟動後立即退出 (exit={code}): {err_tail or '無 stderr 輸出'}")
 
         katago_proc = proc
@@ -126,15 +132,17 @@ def score_board(req: ScoreRequest):
                     line = proc.stdout.readline()
                     if not line:
                         code = proc.poll()
-                        err_tail = read_stderr_tail(proc)
+                        time.sleep(0.2)
+                        err_tail = read_stderr_tail()
                         katago_proc = None
                         raise RuntimeError(
                             f"KataGo 沒有回應 (exit={code}): {err_tail or '無 stderr 輸出'}"
                         )
                     data = json.loads(line)
-                    if data.get("id") == query_id:
-                        if "error" in data:
-                            raise HTTPException(status_code=400, detail=data["error"])
+                    if "error" in data and data.get("id") in (query_id, None):
+                        raise HTTPException(status_code=400, detail=data["error"])
+                    # KataGo 可能先回一行 warning，要跳過，等真正的結果
+                    if data.get("id") == query_id and "rootInfo" in data:
                         root = data.get("rootInfo", {})
                         return {
                             "scoreLead": root.get("scoreLead", 0),
