@@ -4,10 +4,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y \
-    python3 python3-pip wget unzip libzip4 libgomp1 ca-certificates \
-    && wget -q -O /tmp/libzip5.deb http://archive.ubuntu.com/ubuntu/pool/main/libz/libzip/libzip5_1.7.3-1ubuntu2_amd64.deb \
-    && dpkg -i /tmp/libzip5.deb \
-    && rm -f /tmp/libzip5.deb \
+    python3 python3-pip wget unzip libzip4 libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 # 下載 KataGo 官方輕量 Eigen CPU 版執行檔 (v1.15.3)
