@@ -1,5 +1,7 @@
 import json
+import math
 import os
+import random
 import subprocess
 import threading
 import time
@@ -104,10 +106,7 @@ def health():
 
 @app.post("/api/score")
 def score_board(req: ScoreRequest):
-    global katago_proc
-    query_id = str(uuid.uuid4())
-    payload = {
-        "id": query_id,
+    data = run_katago({
         "rules": req.rules,
         "komi": req.komi,
         "boardXSize": req.boardXSize,
@@ -116,7 +115,20 @@ def score_board(req: ScoreRequest):
         "moves": req.moves,
         "maxVisits": min(max(req.maxVisits or 16, 4), 60),
         "includeOwnership": True,
+    })
+    root = data.get("rootInfo", {})
+    return {
+        "scoreLead": root.get("scoreLead", 0),
+        "winrate": root.get("winrate", 0.5),
+        "ownership": data.get("ownership", []),
     }
+
+
+def run_katago(payload: dict) -> dict:
+    """送一個查詢給 KataGo，回傳完整結果。"""
+    global katago_proc
+    query_id = str(uuid.uuid4())
+    payload["id"] = query_id
     encoded_payload = json.dumps(payload) + "\n"
 
     with katago_lock:
@@ -143,12 +155,7 @@ def score_board(req: ScoreRequest):
                         raise HTTPException(status_code=400, detail=data["error"])
                     # KataGo 可能先回一行 warning，要跳過，等真正的結果
                     if data.get("id") == query_id and "rootInfo" in data:
-                        root = data.get("rootInfo", {})
-                        return {
-                            "scoreLead": root.get("scoreLead", 0),
-                            "winrate": root.get("winrate", 0.5),
-                            "ownership": data.get("ownership", []),
-                        }
+                        return data
             except HTTPException:
                 raise
             except BrokenPipeError as e:
@@ -159,3 +166,63 @@ def score_board(req: ScoreRequest):
                 katago_proc = None
 
         raise HTTPException(status_code=500, detail=last_error or "KataGo 分析失敗")
+
+COLS = "ABCDEFGHJKLMNOPQRST"
+
+
+class MoveRequest(BaseModel):
+    boardSize: int = 9
+    komi: float = 5.5
+    stones: List[List[str]] = []  # [["B","C3"], ...]
+    player: str = "W"
+    level: int = 0  # 0=30級 ... 29=1級，30=1段 ... 38=9段
+
+
+@app.post("/api/move")
+def choose_move(req: MoveRequest):
+    """依難度回傳候選著點（依優先順序），由網頁挑第一個合法的。"""
+    size = req.boardSize
+    if size not in (9, 13, 19):
+        raise HTTPException(status_code=400, detail="只支援 9、13、19 路")
+    level = min(max(req.level, 0), 38)
+    dan = level - 29  # <=0 代表級位
+    data = run_katago({
+        "rules": "chinese", "komi": req.komi,
+        "boardXSize": size, "boardYSize": size,
+        "initialStones": req.stones, "initialPlayer": req.player, "moves": [],
+        "maxVisits": 8 + (dan - 1) * 6 if dan > 0 else 4,
+        "includePolicy": True,
+    })
+    policy = data["policy"]
+    legal = [i for i in range(size * size) if policy[i] >= 0]
+    if not legal or policy[-1] >= max(policy[i] for i in legal):
+        return {"moves": ["pass"]}
+
+    def xy(i):
+        return [i % size, i // size]
+
+    # 4段以上：照搜尋結果下
+    if dan >= 4:
+        out = []
+        for info in sorted(data.get("moveInfos", []), key=lambda m: m["order"])[:8]:
+            m = info["move"]
+            out.append("pass" if m == "pass" else [COLS.index(m[0]), size - int(m[1:])])
+        if out:
+            return {"moves": out}
+
+    weakness = max(0.0, (29 - level) / 29)  # 30級=1，1級以上=0
+    temp = 0.8 + 0.8 * weakness if dan <= 0 else 0.6
+
+    def score(i):  # Gumbel 抽樣：溫度越高，越常下次佳手
+        gumbel = -math.log(-math.log(random.uniform(1e-9, 1 - 1e-9)))
+        return math.log(policy[i] + 1e-9) / temp + gumbel
+
+    ranked = sorted(legal, key=score, reverse=True)
+    # 低級位：有一定機率在棋子附近隨意下
+    if random.random() < 0.6 * weakness ** 1.5 and req.stones:
+        taken = [(COLS.index(c[0]), size - int(c[1:])) for _, c in req.stones]
+        near = [i for i in legal
+                if any(abs(i % size - x) + abs(i // size - y) <= 2 for x, y in taken)]
+        random.shuffle(near)
+        ranked = near[:4] + ranked
+    return {"moves": [xy(i) for i in ranked[:12]]}
